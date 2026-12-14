@@ -77,3 +77,14 @@ PAYMENT_PROVIDER: str = os.getenv("PAYMENT_PROVIDER", "").strip().lower()
 VAPID_PUBLIC_KEY: str = os.getenv("VAPID_PUBLIC_KEY", "").strip()
 VAPID_PRIVATE_KEY: str = os.getenv("VAPID_PRIVATE_KEY", "").strip()
 VAPID_SUBJECT: str = os.getenv("VAPID_SUBJECT", "mailto:info@novong.com").strip()
+
+# WhatsApp order alerts for merchants (Meta WhatsApp Cloud API). Off unless WHATSAPP_ENABLED is
+# true AND the token and phone-number id are set. Template names must match the templates approved
+# in Meta's WhatsApp Manager (see WHATSAPP_SETUP.md).
+WHATSAPP_ENABLED: bool = os.getenv("WHATSAPP_ENABLED", "False").lower() in ("true", "1", "t")
+WHATSAPP_TOKEN: str = os.getenv("WHATSAPP_TOKEN", "").strip()
+WHATSAPP_PHONE_NUMBER_ID: str = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+WHATSAPP_API_VERSION: str = os.getenv("WHATSAPP_API_VERSION", "v23.0").strip()
+WHATSAPP_TEMPLATE_LANG: str = os.getenv("WHATSAPP_TEMPLATE_LANG", "en").strip()
+WHATSAPP_ORDER_TEMPLATE: str = os.getenv("WHATSAPP_ORDER_TEMPLATE", "novo_new_order").strip()
+WHATSAPP_CODE_TEMPLATE: str = os.getenv("WHATSAPP_CODE_TEMPLATE", "novo_verify_code").strip()

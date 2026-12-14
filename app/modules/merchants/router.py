@@ -15,6 +15,49 @@ async def get_my_merchant(db: AsyncSession = Depends(get_db), current_user: dict
     return {"success": True, "message": "My merchant profile retrieved", "data": merchant_data}
 
 
+@router.get("/me/whatsapp", status_code=status.HTTP_200_OK)
+async def get_my_whatsapp(db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    """WhatsApp order alerts: whether they're available, the connected number (masked), on/off."""
+    from app.modules.merchants import whatsapp
+
+    return {"success": True, "data": await whatsapp.get_settings(db, current_user["user_id"])}
+
+
+@router.post("/me/whatsapp/code", status_code=status.HTTP_200_OK)
+async def send_my_whatsapp_code(payload: dict = Body(...), db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    """Send a 6-digit code to {number} on WhatsApp to prove the merchant owns it."""
+    from app.modules.merchants import whatsapp
+
+    data = await whatsapp.send_code(db, current_user["user_id"], (payload or {}).get("number"))
+    return {"success": True, "message": "Code sent on WhatsApp", "data": data}
+
+
+@router.post("/me/whatsapp/verify", status_code=status.HTTP_200_OK)
+async def verify_my_whatsapp(payload: dict = Body(...), db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    """{number, code}: connect the number and turn WhatsApp order alerts on."""
+    from app.modules.merchants import whatsapp
+
+    payload = payload or {}
+    data = await whatsapp.verify(db, current_user["user_id"], payload.get("number"), payload.get("code"))
+    return {"success": True, "message": "WhatsApp connected", "data": data}
+
+
+@router.patch("/me/whatsapp", status_code=status.HTTP_200_OK)
+async def update_my_whatsapp(payload: dict = Body(...), db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    """{alerts_on: bool}"""
+    from app.modules.merchants import whatsapp
+
+    data = await whatsapp.set_alerts(db, current_user["user_id"], (payload or {}).get("alerts_on"))
+    return {"success": True, "data": data}
+
+
+@router.delete("/me/whatsapp", status_code=status.HTTP_200_OK)
+async def disconnect_my_whatsapp(db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
+    from app.modules.merchants import whatsapp
+
+    return {"success": True, "message": "WhatsApp disconnected", "data": await whatsapp.disconnect(db, current_user["user_id"])}
+
+
 @router.get("", status_code=status.HTTP_200_OK)
 async def list_merchants(db: AsyncSession = Depends(get_db), current_user: dict = Depends(require_role("admin"))):
     """Admin: list all active merchants on the platform."""

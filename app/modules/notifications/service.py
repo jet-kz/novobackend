@@ -149,6 +149,46 @@ async def _alert_merchant_new_order(db, order, merchant) -> None:
     )
 
 
+_WHATSAPP_PAY = {"card": "Paid online", "cash": "Cash on delivery", "transfer": "Transfer on delivery"}
+
+
+def whatsapp_items(items: list[dict]) -> str:
+    """'2× Jollof rice (Protein: Beef; note: no pepper), 1× Coke' — one line, for a WhatsApp template."""
+    parts = []
+    for item in items:
+        extras = []
+        for a in item.get("addons") or []:
+            if isinstance(a, dict) and a.get("name"):
+                qty = int(a.get("quantity") or 1)
+                extras.append((f"{qty}× " if qty > 1 else "") + str(a["name"]))
+        if item.get("note"):
+            extras.append(f"note: {item['note']}")
+        line = f"{int(item.get('quantity') or 1)}× {item.get('name') or 'Item'}"
+        parts.append(line + (f" ({', '.join(extras)})" if extras else ""))
+    return ", ".join(parts)
+
+
+async def _whatsapp_merchant_new_order(db, order, merchant, store, items: list[dict]) -> None:
+    """WhatsApp alert to the merchant's verified number, if they turned it on."""
+    from app.core import whatsapp
+    from app.modules.notifications.models import MerchantWhatsApp
+
+    if not whatsapp.whatsapp_enabled():
+        return
+    row = await db.get(MerchantWhatsApp, merchant.id)
+    if not row or not row.alerts_on:
+        return
+    await whatsapp.send_new_order(
+        row.phone,
+        order_id=str(order.id),
+        store=store.name if store else merchant.name,
+        total=f"₦{float(order.total or 0):,.0f}",
+        payment=_WHATSAPP_PAY.get(order.payment_method, "See order"),
+        items=whatsapp_items(items),
+        note=order.customer_note or "None",
+    )
+
+
 async def _alert_riders_new_job(db, order, store) -> None:
     """Tell every approved rider who is online that a job is waiting."""
     from app.modules.riders.models import RiderProfile
@@ -265,6 +305,7 @@ async def order_placed(db, order_id: str, track_url: str | None = None) -> None:
     if order.payment_method != "card" and merchant:
         await _alert_merchant_new_order(db, order, merchant)
         await _send_to_user(db, merchant.owner_id, lambda _: templates.merchant_new_order(store_name, data, items))
+        await _whatsapp_merchant_new_order(db, order, merchant, store, items)
 
 
 @_guarded
@@ -282,6 +323,7 @@ async def payment_received(db, order_id: str, amount) -> None:
         store_name = store.name if store else "your store"
         await _alert_merchant_new_order(db, order, merchant)
         await _send_to_user(db, merchant.owner_id, lambda _: templates.merchant_new_order(store_name, data, items))
+        await _whatsapp_merchant_new_order(db, order, merchant, store, items)
 
 
 @_guarded
