@@ -1,5 +1,10 @@
 """
-Payout flow (Bachs Connect, "separate transfers"):
+Payout flow with WittyPay or Monnify ("direct" providers): a merchant or rider adds their bank
+account once (we check the name with the provider's account lookup); an admin "settles" what they've
+earned and the provider sends it straight to that bank account from Novo's balance. No connected
+account, no withdrawal step.
+
+Payout flow with Bachs Connect ("separate transfers"), kept for PAYMENT_PROVIDER=bachs:
 
 1. A merchant or rider adds their bank details once -> we create a Bachs connected account
    (recipient) for them and attach the bank as its payout destination. Bachs may ask for ID
@@ -23,6 +28,9 @@ from app.core import config
 from app.modules.payments.bachs_service import (
     BachsError, available_amount, bachs_request, capability_status, money, requirements_due,
 )
+from app.modules.payments import monnify_service as monnify
+from app.modules.payments import wittypay_service as wittypay
+from app.modules.payments.monnify_service import active_provider
 from app.modules.payouts.models import PayoutAccount, Settlement, Withdrawal
 
 logger = logging.getLogger("novo.payouts")
@@ -37,6 +45,21 @@ NIGERIAN_BANKS = [
     ("221", "Stanbic IBTC"), ("068", "Standard Chartered"), ("232", "Sterling Bank"), ("100", "Suntrust Bank"),
     ("032", "Union Bank"), ("033", "UBA"), ("215", "Unity Bank"), ("035", "Wema Bank"), ("057", "Zenith Bank"),
 ]
+
+
+# Providers that pay straight to the payee's bank account.
+DIRECT_PROVIDERS = ("wittypay", "monnify")
+PROVIDER_NAMES = {"wittypay": "WittyPay", "monnify": "Monnify", "bachs": "Bachs"}
+DIRECT_ERRORS = (monnify.MonnifyError, wittypay.WittyPayError)
+
+
+def direct_api(provider: Optional[str]):
+    """The client module for a direct provider (same function names in both)."""
+    return wittypay if provider == "wittypay" else monnify
+
+
+def _min_payout(provider: str) -> float:
+    return wittypay.MIN_PAYOUT if provider == "wittypay" else 20.0
 
 
 def _http(exc: BachsError) -> HTTPException:
@@ -122,7 +145,7 @@ class PayoutService:
         settled = (await db.execute(
             select(func.coalesce(func.sum(Settlement.amount), 0)).where(
                 Settlement.payee_type == payee_type, Settlement.payee_id == payee_id,
-                Settlement.status.in_(("processing", "paid")),
+                Settlement.status.in_(("processing", "awaiting_otp", "paid")),
             )
         )).scalar() or 0
         owed = round(earned - cash - refunds - float(settled), 2)
@@ -172,6 +195,9 @@ class PayoutService:
         last = str(data.get("last_name") or "").strip()
         if not bank_code or len(account_number) != 10:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose your bank and enter your 10-digit account number")
+        provider = active_provider()
+        if provider in DIRECT_PROVIDERS:
+            return await PayoutService._setup_direct(db, user, payee_type, payee_id, bank_code, account_number, data, provider)
         if len(account_name) < 3 or not first or not last:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter the account name and your first and last name")
 
@@ -218,6 +244,36 @@ class PayoutService:
         return await PayoutService.refresh_account(db, account)
 
     @staticmethod
+    async def _setup_direct(db: AsyncSession, user: dict, payee_type: str, payee_id: str, bank_code: str,
+                            account_number: str, data: dict, provider: str = "monnify") -> PayoutAccount:
+        """Check the account name with the bank (via WittyPay/Monnify) and save it. Payouts go straight there."""
+        try:
+            found = await direct_api(provider).resolve_account(account_number, bank_code)
+        except DIRECT_ERRORS as exc:
+            if exc.status_code >= 500:
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Couldn't check the account with the bank. Try again.")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="That account number doesn't match the bank you chose. Check both and try again.")
+        name = str(found.get("accountName") or "").strip()
+        if not name:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The bank didn't return a name for that account. Check the number.")
+        account = await PayoutService.account_for(db, payee_type, payee_id)
+        if not account:
+            account = PayoutAccount(owner_type=payee_type, owner_id=payee_id, user_id=user["user_id"])
+            db.add(account)
+        account.user_id = user["user_id"]
+        account.bank_code = bank_code
+        account.bank_name = str(data.get("bank_name") or found.get("bankName") or dict(NIGERIAN_BANKS).get(bank_code) or "")[:100]
+        account.account_number = account_number
+        account.account_last4 = account_number[-4:]
+        account.account_name = name[:150]
+        account.status = "active"
+        account.transfers_enabled = account.payouts_enabled = True
+        account.requirements_due = []
+        await db.commit()
+        return account
+
+    @staticmethod
     async def onboarding_link(db: AsyncSession, user: dict) -> str:
         payee_type, payee_id, _ = await PayoutService.payee_for_user(db, user)
         account = await PayoutService.account_for(db, payee_type, payee_id)
@@ -258,6 +314,9 @@ class PayoutService:
         if amount <= 0:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter an amount greater than zero")
         account = await PayoutService.account_for(db, payee_type, payee_id)
+        provider = active_provider()
+        if provider in DIRECT_PROVIDERS:
+            return await PayoutService._settle_direct(db, account, payee_type, payee_id, amount, note, admin_id, provider)
         if not account or not account.bachs_account_id:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This payee hasn't added their bank details yet")
         account = await PayoutService.refresh_account(db, account)
@@ -268,7 +327,7 @@ class PayoutService:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"That's more than they're owed (₦{owed:,.2f})")
 
         settlement = Settlement(
-            payee_type=payee_type, payee_id=payee_id, amount=amount, currency="NGN",
+            payee_type=payee_type, payee_id=payee_id, amount=amount, currency="NGN", provider="bachs",
             status="processing", note=(note or "")[:255] or None, created_by=admin_id,
         )
         db.add(settlement)
@@ -298,6 +357,110 @@ class PayoutService:
         notify.settlement_sent(account.user_id, amount, "/merchant/earnings" if payee_type == "merchant" else "/rider/earnings")
         return settlement
 
+    @staticmethod
+    async def _settle_direct(db: AsyncSession, account: Optional[PayoutAccount], payee_type: str, payee_id: str,
+                             amount: float, note: Optional[str], admin_id: str, provider: str = "monnify") -> Settlement:
+        from app.modules.notifications import service as notify
+
+        api, name = direct_api(provider), PROVIDER_NAMES[provider]
+        if not api.payouts_enabled():
+            missing = "WITTYPAY_SECRET_KEY" if provider == "wittypay" else "MONNIFY_WALLET_ACCOUNT"
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail=f"{name} payouts aren't set up on the server ({missing} is missing)")
+        if not account or not account.account_number or not account.bank_code:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="This payee needs to add (or re-add) their bank account before they can be paid")
+        if amount < _min_payout(provider):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{name}'s minimum transfer is ₦{_min_payout(provider):,.0f}")
+        await db.execute(select(PayoutAccount).where(PayoutAccount.id == account.id).with_for_update())
+        owed = (await PayoutService.earnings(db, payee_type, payee_id))["owed"]
+        if amount > owed + 0.01:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"That's more than they're owed (₦{owed:,.2f})")
+        settlement = Settlement(
+            id=uuid.uuid4(), payee_type=payee_type, payee_id=payee_id, amount=amount, currency="NGN", provider=provider,
+            status="processing", note=(note or "")[:255] or None, created_by=admin_id,
+        )
+        settlement.provider_reference = f"NOVO-ST-{settlement.id.hex[:20]}"
+        db.add(settlement)
+        await db.commit()  # reserve it before calling the provider so a double click can't overpay
+        try:
+            res = await api.send_transfer(
+                amount=amount, reference=settlement.provider_reference,
+                narration=f"Novo payout {settlement.id.hex[:8]}", bank_code=account.bank_code,
+                account_number=account.account_number, account_name=account.account_name or "",
+            )
+        except DIRECT_ERRORS as exc:
+            if exc.status_code >= 500:
+                # Unknown outcome: keep it 'processing'; the webhook or the next status check settles it.
+                logger.warning("%s transfer %s outcome unknown: %s", name, settlement.provider_reference, exc.message)
+                return settlement
+            settlement.status = "failed"
+            settlement.failure_reason = exc.message[:500]
+            await db.commit()
+            low = exc.message.lower()
+            detail = (f"Novo's {name} balance doesn't have enough money for this payout. Fund it, then try again."
+                      if "insufficient" in low else f"{name}: {exc.message}")
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+        PayoutService._apply_transfer(settlement, res.get("status"))
+        await db.commit()
+        if settlement.status in ("paid", "processing"):
+            notify.settlement_sent(account.user_id, amount, "/merchant/earnings" if payee_type == "merchant" else "/rider/earnings")
+        return settlement
+
+    @staticmethod
+    def _apply_transfer(settlement: Settlement, provider_status) -> None:
+        new = direct_api(settlement.provider).transfer_status(provider_status)
+        settlement.status = new
+        if new == "paid":
+            settlement.settled_at = datetime.now(timezone.utc)
+        elif new == "failed" and not settlement.failure_reason:
+            name = PROVIDER_NAMES.get(settlement.provider or "monnify", "Provider")
+            settlement.failure_reason = f"{name}: {str(provider_status or 'failed').lower()}"
+
+    @staticmethod
+    async def authorize_settlement(db: AsyncSession, settlement_id: str, otp: str) -> Settlement:
+        """Monnify emails an OTP when 2FA is on for the wallet; the admin types it here."""
+        try:
+            sid = uuid.UUID(str(settlement_id))
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Settlement not found")
+        settlement = await db.get(Settlement, sid)
+        if not settlement or settlement.provider != "monnify":
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Settlement not found")
+        if settlement.status != "awaiting_otp":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This payout isn't waiting for a code")
+        try:
+            res = await monnify.authorize_transfer(settlement.provider_reference, otp.strip())
+        except monnify.MonnifyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Monnify: {exc.message}")
+        PayoutService._apply_transfer(settlement, res.get("status") or "PENDING")
+        await db.commit()
+        return settlement
+
+    @staticmethod
+    async def sync_direct_transfer(db: AsyncSession, reference: str, reversed_: bool = False) -> Optional[Settlement]:
+        """Look a WittyPay/Monnify payout up again (webhook, or a status check) and update it."""
+        from app.modules.notifications import service as notify
+
+        if not reference:
+            return None
+        settlement = (await db.execute(select(Settlement).where(Settlement.provider_reference == reference))).scalars().first()
+        if not settlement or settlement.status == "failed":
+            return settlement
+        if settlement.provider not in DIRECT_PROVIDERS:
+            return settlement
+        res = await direct_api(settlement.provider).get_transfer(reference)
+        was = settlement.status
+        PayoutService._apply_transfer(settlement, "REVERSED" if reversed_ else res.get("status"))
+        if reversed_:
+            settlement.failure_reason = "The bank sent the money back (transfer reversed)"
+        await db.commit()
+        if settlement.status == "failed" and was != "failed":
+            account = await PayoutService.account_for(db, settlement.payee_type, settlement.payee_id)
+            if account:
+                notify.withdrawal_finished(account.user_id, settlement.amount, False, settlement.failure_reason)
+        return settlement
+
     # ── Withdraw (payee) ─────────────────────────────────────────────────────
 
     @staticmethod
@@ -315,6 +478,9 @@ class PayoutService:
 
     @staticmethod
     async def withdraw(db: AsyncSession, user: dict, amount: Optional[float]) -> Withdrawal:
+        if active_provider() in DIRECT_PROVIDERS:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="No need to withdraw: Novo sends your money straight to your bank account.")
         payee_type, payee_id, _ = await PayoutService.payee_for_user(db, user)
         account = await PayoutService.account_for(db, payee_type, payee_id)
         if not account or not account.bachs_account_id:

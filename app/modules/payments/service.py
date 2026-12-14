@@ -14,6 +14,8 @@ from app.modules.notifications import service as notify
 
 logger = logging.getLogger(__name__)
 
+PAID_MONNIFY = {"PAID", "OVERPAID"}
+
 
 def order_id_from_reference(reference: str) -> str:
     """Checkout uses `<order_id>_<timestamp>` so a retried payment gets a fresh Paystack reference."""
@@ -146,7 +148,7 @@ class PaymentService:
         reference: str, provider_metadata: dict | None = None,
     ) -> dict:
         """
-        Idempotently mark an order paid. Every provider (Paystack, Bachs) ends here.
+        Idempotently mark an order paid. Every provider (Paystack, Bachs, Monnify, WittyPay) ends here.
         Callers must already have checked amount and currency against the order.
         """
         from app.modules.payments.refunds import schedule_auto_refund
@@ -171,7 +173,7 @@ class PaymentService:
             # same checkout; a different checkout means the customer really paid twice -> refund the extra.
             checkout_id = metadata.get("checkout_id")
             seen = {(t.provider_metadata or {}).get("checkout_id") for t in prior if isinstance(t.provider_metadata, dict)}
-            if provider == "bachs" and checkout_id and prior and checkout_id not in seen:
+            if provider in ("bachs", "wittypay") and checkout_id and prior and checkout_id not in seen:
                 db.add(PaymentTransaction(
                     payment_id=payment.id, txn_type="charge", provider=provider, provider_reference=reference,
                     amount=amount, currency=currency, status="duplicate", provider_metadata=metadata,
@@ -283,6 +285,108 @@ class PaymentService:
         payment = await PaymentService._owned_payment(db, payment_id, current_user)
         result = await db.execute(select(Refund).where(Refund.payment_id == payment.id))
         return result.scalars().all()
+
+    @staticmethod
+    async def apply_monnify_transaction(db: AsyncSession, txn: dict) -> dict:
+        """
+        Record a Monnify transaction (always one fetched from Monnify's API, never a raw webhook body).
+        PAID/OVERPAID -> order paid; PARTIALLY_PAID -> short payment kept for refund.
+        """
+        meta = txn.get("metaData") if isinstance(txn.get("metaData"), dict) else {}
+        payment_ref = str(txn.get("paymentReference") or "")
+        order_id = meta.get("order_id") or (payment_ref.rsplit("-", 1)[0] if "-" in payment_ref else None)
+        order = await db.get(Order, order_id) if order_id else None
+        if not order:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No order matches this payment")
+        txn_ref = str(txn.get("transactionReference") or "")
+        state = str(txn.get("paymentStatus") or "").upper()
+        try:
+            amount = float(txn.get("amountPaid") or 0)
+        except (TypeError, ValueError):
+            amount = 0.0
+        currency = str(txn.get("currency") or txn.get("currencyCode") or "NGN").upper()
+        if not txn_ref or amount <= 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment not completed")
+        if currency != (order.currency or "NGN").upper():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment currency does not match the order")
+        sources = txn.get("paymentSourceInformation") or txn.get("accountPayments") or []
+        source = sources[0] if isinstance(sources, list) and sources and isinstance(sources[0], dict) else {}
+        metadata = {
+            "checkout_id": txn_ref,
+            "transaction_reference": txn_ref,
+            "payment_reference": payment_ref,
+            "payment_method": txn.get("paymentMethod"),
+            "settlement_amount": txn.get("settlementAmount"),
+            # Where a bank transfer came from: Monnify can refund straight back to it.
+            "source_account": source.get("accountNumber"),
+            "source_bank_code": source.get("bankCode"),
+            "source_account_name": source.get("accountName"),
+        }
+        if state == "PARTIALLY_PAID" or (state in PAID_MONNIFY and amount + 0.005 < float(order.total or 0)):
+            await PaymentService.record_short_payment(db, order, amount=amount, currency=currency, provider="monnify",
+                                                      reference=f"monnify:{txn_ref}", metadata=metadata)
+            return {"order_id": order.id, "short_payment": True}
+        if state not in PAID_MONNIFY:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Payment is {state.lower() or 'not complete'}")
+        return await PaymentService.record_charge(
+            db, order, amount=amount, currency=currency, provider="monnify", reference=f"monnify:{txn_ref}",
+            provider_metadata=metadata,
+        )
+
+    @staticmethod
+    async def apply_wittypay_payment(db: AsyncSession, data: dict) -> dict:
+        """
+        Record a WittyPay payment (always one fetched from GET /payments, never a raw webhook body).
+        Our reference is '<order id>-<6 hex>', so the order comes from the reference.
+        """
+        reference = str(data.get("reference") or "")
+        meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        order_id = meta.get("order_id") or (reference.rsplit("-", 1)[0] if "-" in reference else None)
+        order = await db.get(Order, order_id) if order_id else None
+        if not order:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No order matches this payment")
+        state = str(data.get("status") or "").lower()
+        if state != "success":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Payment is {state or 'not complete'}")
+        try:
+            amount = float(data.get("amount") or 0)
+        except (TypeError, ValueError):
+            amount = 0.0
+        currency = str(data.get("currency") or "NGN").upper()
+        if amount <= 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment not completed")
+        if currency != (order.currency or "NGN").upper():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payment currency does not match the order")
+        metadata = {
+            "checkout_id": reference,
+            "reference": reference,
+            "order_no": data.get("order_no") or data.get("orderNo"),
+            "payment_method": data.get("pay_method"),
+            "fee": data.get("fee"),
+            "net_amount": data.get("net_amount") if data.get("net_amount") is not None else data.get("net"),
+        }
+        provider_ref = f"wittypay:{reference}"
+        if amount + 0.005 < float(order.total or 0):
+            await PaymentService.record_short_payment(db, order, amount=amount, currency=currency, provider="wittypay",
+                                                      reference=provider_ref, metadata=metadata)
+            return {"order_id": order.id, "short_payment": True}
+        return await PaymentService.record_charge(
+            db, order, amount=amount, currency=currency, provider="wittypay", reference=provider_ref,
+            provider_metadata=metadata,
+        )
+
+    @staticmethod
+    async def record_short_payment(db: AsyncSession, order: Order, *, amount: float, currency: str, provider: str,
+                                   reference: str, metadata: dict) -> None:
+        if (await db.execute(select(PaymentTransaction.id).where(PaymentTransaction.provider_reference == reference))).first():
+            return
+        payment = await PaymentService._get_or_create_payment(db, order)
+        db.add(PaymentTransaction(
+            payment_id=payment.id, txn_type="charge", provider=provider, provider_reference=reference, amount=amount,
+            currency=currency, status="underpaid", provider_metadata=metadata,
+        ))
+        await db.commit()
+        notify.short_payment(order.id, amount, order.total)
 
     @staticmethod
     async def apply_bachs_short_payment(db: AsyncSession, data: dict) -> None:

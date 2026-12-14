@@ -331,7 +331,7 @@ class AdminService:
     async def refund(db: AsyncSession, order_id: str, data: dict, actor: dict) -> dict:
         """
         Refund an order (validated by the router). data:
-          method: 'bachs' (send the money back through Bachs) or 'manual' (already sent by bank transfer)
+          method: 'online' (back through the provider that took the payment) or 'manual' (already sent by bank transfer)
           charge_reference: which payment to refund (defaults to the order's payment)
           amount: None for the full amount
           reason: one of REASONS; note: free text
@@ -387,8 +387,11 @@ class AdminService:
         refunded = (await db.execute(select(func.coalesce(func.sum(Refund.amount), 0)).where(Refund.status == "succeeded"))).scalar() or 0
         cod = (await db.execute(select(func.coalesce(func.sum(Order.total), 0)).where(
             Order.status == "DELIVERED", Order.payment_method.in_(("cash", "transfer"))))).scalar() or 0
+        from app.modules.payments.monnify_service import active_provider
+
         return {
             "total": total,
+            "provider": active_provider(),  # who takes new online payments
             "totals": {"collected_online": float(collected), "refunded": float(refunded), "collected_on_delivery": float(cod)},
             "items": [
                 {**model_to_dict(t), "order_id": oid, "customer_name": name, "order_total": ot, "order_status": ost}

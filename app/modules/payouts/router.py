@@ -7,7 +7,10 @@ from app.core.security import get_current_user, require_role
 from app.core.serializers import model_to_dict
 from app.modules.payments.bachs_service import BachsError, available_amount, bachs_enabled, bachs_request
 from app.modules.payouts.models import PayoutAccount, Settlement, Withdrawal
-from app.modules.payouts.service import NIGERIAN_BANKS, PayoutService
+from app.modules.payouts.service import DIRECT_ERRORS, DIRECT_PROVIDERS, NIGERIAN_BANKS, PayoutService, direct_api
+from app.modules.payments import monnify_service as monnify
+from app.modules.payments import wittypay_service as wittypay
+from app.modules.payments.monnify_service import active_provider
 
 router = APIRouter()
 
@@ -23,13 +26,23 @@ def _account_view(account: PayoutAccount | None) -> dict | None:
         "bank_name": account.bank_name,
         "account_last4": account.account_last4,
         "account_name": account.account_name,
+        # WittyPay/Monnify pay to the full account number; accounts added under Bachs only kept the last 4 digits.
+        "direct_ready": bool(account.account_number),
     }
 
 
 @router.get("/banks", status_code=status.HTTP_200_OK)
 async def list_banks():
-    """Nigerian banks for the payout form (from Bachs when available)."""
-    if bachs_enabled():
+    """Nigerian banks for the payout form (from the payment provider when available)."""
+    provider = active_provider()
+    if (provider == "monnify" and monnify.monnify_enabled()) or (provider == "wittypay" and wittypay.wittypay_enabled()):
+        try:
+            banks = await direct_api(provider).banks()
+            if banks:
+                return {"success": True, "data": sorted(banks, key=lambda b: b["name"] or "")}
+        except DIRECT_ERRORS:
+            pass
+    elif bachs_enabled():
         try:
             res = await bachs_request("GET", "/v1/reference/banks", params={"country": "NG"})
             items = res if isinstance(res, list) else (res.get("items") or res.get("banks") or [])
@@ -61,6 +74,8 @@ async def my_payouts(db: AsyncSession = Depends(get_db), current_user: dict = De
         )).scalars().all()
     return {"success": True, "data": {
         "payee_type": payee_type,
+        # 'wittypay'/'monnify': admins pay straight to the bank account (no verification link, no withdrawals).
+        "provider": active_provider(),
         "earnings": await PayoutService.earnings(db, payee_type, payee_id),
         "account": _account_view(account),
         "withdrawable": await PayoutService.connected_balance(account) if account else None,
@@ -119,15 +134,29 @@ async def admin_overview(db: AsyncSession = Depends(get_db), _: dict = Depends(r
             "account": _account_view(accounts.get((payee_type, payee_id))),
         })
 
+    provider = active_provider()
     balance = None
-    if bachs_enabled():
+    if provider in DIRECT_PROVIDERS:
+        balance = await direct_api(provider).wallet_balance()
+        # Catch up on payouts whose webhook hasn't arrived.
+        stuck = (await db.execute(select(Settlement).where(
+            Settlement.provider.in_(DIRECT_PROVIDERS), Settlement.status == "processing").limit(10))).scalars().all()
+        for item in stuck:
+            try:
+                await PayoutService.sync_direct_transfer(db, item.provider_reference)
+            except DIRECT_ERRORS:
+                continue
+    elif bachs_enabled():
         try:
             balance = available_amount(await bachs_request("GET", "/v1/balances"))
         except BachsError:
             balance = None
     recent = (await db.execute(select(Settlement).order_by(Settlement.created_at.desc()).limit(50))).scalars().all()
+    configured = direct_api(provider).payouts_enabled() if provider in DIRECT_PROVIDERS else bachs_enabled()
     return {"success": True, "data": {
-        "bachs_configured": bachs_enabled(),
+        "provider": provider,
+        "configured": configured,
+        "bachs_configured": configured,  # older frontends
         "available_balance": balance,
         "payees": rows,
         "settlements": [model_to_dict(s) for s in recent],
@@ -144,6 +173,20 @@ async def settle(payload: dict = Body(...), db: AsyncSession = Depends(get_db), 
     from app.core.audit import record
 
     record(db, current_user, "settlement.send", settlement.payee_type, settlement.payee_id,
-           {"amount": settlement.amount, "status": settlement.status, "transfer": settlement.bachs_transfer_id})
+           {"amount": settlement.amount, "status": settlement.status, "transfer": settlement.bachs_transfer_id or settlement.provider_reference})
     await db.commit()
-    return {"success": True, "message": "Settlement sent", "data": model_to_dict(settlement)}
+    message = "Enter the code Monnify emailed you to release this payout" if settlement.status == "awaiting_otp" else "Settlement sent"
+    return {"success": True, "message": message, "data": model_to_dict(settlement)}
+
+
+@router.post("/admin/settlements/{settlement_id}/authorize", status_code=status.HTTP_200_OK)
+async def authorize_settlement(settlement_id: str, payload: dict = Body(...), db: AsyncSession = Depends(get_db),
+                               current_user: dict = Depends(require_role("admin"))):
+    """Monnify payouts with 2FA on: send the OTP Monnify emailed. Body: {otp}."""
+    otp = str((payload or {}).get("otp") or "").strip()
+    if not otp:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=400, detail="Enter the code Monnify emailed you")
+    settlement = await PayoutService.authorize_settlement(db, settlement_id, otp)
+    return {"success": True, "message": "Payout authorized", "data": model_to_dict(settlement)}

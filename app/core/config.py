@@ -52,6 +52,27 @@ BACHS_SECRET_KEY: str = os.getenv("BACHS_SECRET_KEY", "").strip()
 BACHS_WEBHOOK_SECRET: str = os.getenv("BACHS_WEBHOOK_SECRET", "").strip()
 BACHS_API_URL: str = os.getenv("BACHS_API_URL", "").strip()
 
+# Monnify (Moniepoint) — collections, refunds and payouts. Keys from the Monnify dashboard
+# (Developer > API keys). Sandbox keys start MK_TEST_, live keys MK_PROD_; the base URL follows the key.
+MONNIFY_API_KEY: str = os.getenv("MONNIFY_API_KEY", "").strip()
+MONNIFY_SECRET_KEY: str = os.getenv("MONNIFY_SECRET_KEY", "").strip()
+MONNIFY_CONTRACT_CODE: str = os.getenv("MONNIFY_CONTRACT_CODE", "").strip()
+# The Monnify wallet account number payouts are sent from (dashboard > Wallet / Disbursement).
+MONNIFY_WALLET_ACCOUNT: str = os.getenv("MONNIFY_WALLET_ACCOUNT", "").strip()
+MONNIFY_API_URL: str = os.getenv("MONNIFY_API_URL", "").strip()
+
+# WittyPay (wittypay.co) — hosted checkout and payouts to bank accounts (no refund API). Keys from
+# the WittyPay dashboard (API keys): sk_test_... / sk_live_.... Webhooks are signed with the secret key.
+WITTYPAY_SECRET_KEY: str = os.getenv("WITTYPAY_SECRET_KEY", "").strip()
+WITTYPAY_API_URL: str = os.getenv("WITTYPAY_API_URL", "").strip()
+# This backend's public address, for webhook URLs sent to providers.
+BACKEND_URL: str = os.getenv("BACKEND_URL", "https://novobackend.onrender.com").strip().rstrip("/")
+
+# Which provider takes new payments and sends payouts: "wittypay", "monnify" or "bachs". When unset:
+# WittyPay if its key is set, then Monnify, then Bachs. Payments already taken are refunded through
+# whichever provider took them (WittyPay has no refund API: those are refunded by bank transfer).
+PAYMENT_PROVIDER: str = os.getenv("PAYMENT_PROVIDER", "").strip().lower()
+
 # Web push (browser/phone notifications). Generate once; the public key is given to browsers.
 VAPID_PUBLIC_KEY: str = os.getenv("VAPID_PUBLIC_KEY", "").strip()
 VAPID_PRIVATE_KEY: str = os.getenv("VAPID_PRIVATE_KEY", "").strip()

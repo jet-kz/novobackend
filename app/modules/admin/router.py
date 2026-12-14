@@ -98,7 +98,7 @@ async def order_detail(order_id: str = Path(...), db: AsyncSession = Depends(get
 @router.post("/orders/{order_id}/refund")
 async def refund_order(order_id: str = Path(...), payload: dict = Body(...), db: AsyncSession = Depends(get_db), actor: dict = Depends(admin_only)):
     """
-    Refund an order, full or partial. Body: {method: 'bachs'|'manual', reason, bearer: 'platform'|'merchant'|'rider',
+    Refund an order, full or partial. Body: {method: 'online'|'manual', reason, bearer: 'platform'|'merchant'|'rider',
     amount?, charge_reference?, note?, reference (manual only)}. Sending only {reference, note?} records a full manual refund.
     """
     from app.modules.payments.refunds import BEARERS, REASONS
@@ -106,8 +106,10 @@ async def refund_order(order_id: str = Path(...), payload: dict = Body(...), db:
     data = dict(payload or {})
     reference = str(data.get("reference") or "").strip()
     method = data.get("method") or ("manual" if reference else "")
-    if method not in ("bachs", "manual"):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose how to refund: through Bachs, or record a bank transfer you made")
+    if method in ("bachs", "monnify", "wittypay"):
+        method = "online"  # back through whichever provider took the payment
+    if method not in ("online", "manual"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose how to refund: online through the payment provider, or record a bank transfer you made")
     if method == "manual" and not reference:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Add the refund reference (from your bank)")
     data["method"], data["reference"] = method, reference

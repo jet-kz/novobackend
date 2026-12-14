@@ -14,6 +14,11 @@ from app.modules.orders.models import Order
 from app.modules.orders.service import OrderService
 from app.modules.orders.status import canonical_stored_status
 from app.modules.payments.bachs_service import PAID_STATUSES, BachsService, verify_webhook_signature
+from app.modules.payments import monnify_service as monnify
+from app.modules.payments import wittypay_service as wittypay
+from app.modules.payments.models import Payment
+from app.modules.payments.monnify_service import active_provider, monnify_enabled
+from sqlalchemy import select
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -36,6 +41,226 @@ def _return_urls(order: Order, guest_token: str) -> tuple[str, str]:
         track = f"{base}/track/{quote(order.id)}?t={quote(guest_token)}"
         return f"{track}&paid=1", f"{track}&payment=cancelled"
     return f"{base}/orders?orderId={quote(order.id)}&paid=1", f"{base}/orders?orderId={quote(order.id)}&payment=cancelled"
+
+
+def _check_payable(order: Order) -> None:
+    if order.payment_status == "paid":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This order is already paid")
+    if canonical_stored_status(order.status) in ("CANCELLED", "FAILED"):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This order was cancelled")
+    if order.payment_method != "card":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This order is paid on delivery")
+
+
+@router.post("/checkout", status_code=status.HTTP_200_OK)
+async def start_checkout(
+    payload: dict = Body(...),
+    db: AsyncSession = Depends(get_db),
+    user: Optional[dict] = Depends(get_optional_user),
+):
+    """Open the payment page for an unpaid online order with whichever provider is active. Returns {checkout_url, checkout_id}."""
+    if active_provider() == "bachs":
+        res = await create_bachs_checkout(payload, db, user)
+        return {"success": True, "data": {**res["data"], "provider": "bachs"}}
+    if active_provider() == "wittypay":
+        return await _wittypay_checkout(payload, db, user)
+
+    order = await _order_for_payment(db, payload, user)
+    _check_payable(order)
+    if not monnify_enabled():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Online payment isn't available right now. Choose cash or transfer on delivery.")
+    success_url, _ = _return_urls(order, str(payload.get("guest_token") or ""))
+    email = (order.customer_email or "").strip() or f"{order.id.lower()}@guest.novong.com"
+    try:
+        session = await monnify.init_transaction(
+            amount=float(order.total),  # never a client-sent amount
+            reference=f"{order.id}-{secrets.token_hex(3)}",  # unique per attempt so retries work
+            order_id=order.id,
+            customer_name=order.customer_name or "Novo customer",
+            customer_email=email,
+            description=f"Novo order {order.id}",
+            redirect_url=success_url,
+        )
+    except monnify.MonnifyError as exc:
+        logger.error("Monnify checkout failed for %s: %s", order.id, exc.message)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY if exc.status_code >= 500 else status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Couldn't start the payment ({exc.message}). Try again, or choose cash or transfer on delivery.",
+        )
+    payment = await PaymentService._get_or_create_payment(db, order)
+    payment.checkout_reference = session.get("transactionReference")
+    await db.commit()
+    return {"success": True, "data": {
+        "checkout_url": session["checkoutUrl"],
+        "checkout_id": session.get("transactionReference"),
+        "provider": "monnify",
+    }}
+
+
+WITTYPAY_PREFIX = "wittypay:"  # marks a WittyPay checkout in Payment.checkout_reference
+
+
+async def _wittypay_checkout(payload: dict, db: AsyncSession, user: Optional[dict]) -> dict:
+    order = await _order_for_payment(db, payload, user)
+    _check_payable(order)
+    if not wittypay.wittypay_enabled():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Online payment isn't available right now. Choose cash or transfer on delivery.")
+    success_url, _ = _return_urls(order, str(payload.get("guest_token") or ""))
+    email = (order.customer_email or "").strip() or f"{order.id.lower()}@guest.novong.com"
+    reference = f"{order.id}-{secrets.token_hex(3)}"  # unique per attempt so retries work
+    try:
+        session = await wittypay.create_payment(
+            amount=float(order.total),  # never a client-sent amount
+            reference=reference,
+            order_id=order.id,
+            customer_name=order.customer_name or "Novo customer",
+            customer_email=email,
+            customer_phone=order.customer_phone,
+            description=f"Novo order {order.id}",
+            callback_url=success_url,
+            notify_url=f"{config.BACKEND_URL}/api/v1/payments/webhook/wittypay",
+        )
+    except wittypay.WittyPayError as exc:
+        logger.error("WittyPay checkout failed for %s: %s", order.id, exc.message)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY if exc.status_code >= 500 else status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Couldn't start the payment ({exc.message}). Try again, or choose cash or transfer on delivery.",
+        )
+    payment = await PaymentService._get_or_create_payment(db, order)
+    payment.checkout_reference = f"{WITTYPAY_PREFIX}{session.get('reference') or reference}"
+    await db.commit()
+    return {"success": True, "data": {
+        "checkout_url": session["checkout_url"],
+        "checkout_id": session.get("reference") or reference,
+        "provider": "wittypay",
+    }}
+
+
+@router.post("/confirm", status_code=status.HTTP_200_OK)
+async def confirm_checkout(
+    payload: dict = Body(...),
+    db: AsyncSession = Depends(get_db),
+    user: Optional[dict] = Depends(get_optional_user),
+):
+    """
+    Called when the customer lands back from the payment page. Asks the provider about the payment and
+    records it if complete (the webhook does the same). Returns the order's payment_status.
+    """
+    order = await _order_for_payment(db, payload, user)
+    if order.payment_status == "paid":
+        return {"success": True, "data": {"order_id": order.id, "payment_status": order.payment_status}}
+    payment = (await db.execute(
+        select(Payment).where(Payment.order_id == order.id).order_by(Payment.created_at.desc())
+    )).scalars().first()
+    # Monnify and WittyPay checkouts are remembered on the payment row; Bachs passes its checkout_id back in the URL.
+    checkout_ref = payment.checkout_reference if payment and payment.checkout_reference else None
+    if checkout_ref and checkout_ref.startswith(WITTYPAY_PREFIX):
+        try:
+            found = await wittypay.get_payment(checkout_ref[len(WITTYPAY_PREFIX):])
+            await PaymentService.apply_wittypay_payment(db, found)
+        except wittypay.WittyPayError as exc:
+            logger.warning("WittyPay lookup failed for %s: %s", order.id, exc.message)
+        except HTTPException as exc:
+            logger.info("WittyPay confirm not applied for %s: %s", order.id, exc.detail)
+        await db.refresh(order)
+        return {"success": True, "data": {"order_id": order.id, "payment_status": order.payment_status}}
+    monnify_ref = checkout_ref
+    if monnify_ref:
+        try:
+            txn = await monnify.get_transaction(monnify_ref)
+            await PaymentService.apply_monnify_transaction(db, txn)
+        except monnify.MonnifyError as exc:
+            logger.warning("Monnify lookup failed for %s: %s", order.id, exc.message)
+        except HTTPException as exc:
+            logger.info("Monnify confirm not applied for %s: %s", order.id, exc.detail)
+        await db.refresh(order)
+        return {"success": True, "data": {"order_id": order.id, "payment_status": order.payment_status}}
+    return await confirm_bachs_checkout(payload, db, user)
+
+
+@router.post("/webhook/wittypay", status_code=status.HTTP_200_OK)
+async def wittypay_webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    """
+    WittyPay webhook (set this URL in the WittyPay dashboard, Webhooks). Signed with the secret key.
+    The body is never trusted for money: payments and payouts are looked up again from WittyPay's API.
+    """
+    raw = await request.body()
+    if not wittypay.verify_signature(raw, request.headers.get("x-wittypay-signature", "")):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
+    try:
+        event = json.loads(raw or b"{}")
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON")
+    kind = str(event.get("event") or request.headers.get("x-wittypay-event") or "").lower()
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    ref = str(data.get("reference") or "")
+    try:
+        if kind in ("payment.success", "payment.failed") and ref:
+            found = await wittypay.get_payment(ref)
+            if str(found.get("status") or "").lower() == "success":
+                result = await PaymentService.apply_wittypay_payment(db, found)
+                return {"received": True, "order_id": result.get("order_id")}
+        elif kind in ("payout.success", "payout.failed") and ref:
+            from app.modules.payouts.service import PayoutService
+
+            await PayoutService.sync_direct_transfer(db, ref)
+        elif kind == "virtual_account.credit":
+            logger.info("WittyPay virtual account credit (not used by Novo): %s", ref)
+    except HTTPException as exc:
+        # Acknowledge so WittyPay stops retrying; logged for manual reconciliation.
+        logger.warning("WittyPay webhook %s not applied: %s", kind, exc.detail)
+        return {"received": True, "applied": False, "reason": exc.detail}
+    except wittypay.WittyPayError as exc:
+        # WittyPay's API was unreachable: answer non-2xx so the webhook is retried (5 min later).
+        logger.warning("WittyPay webhook %s: lookup failed: %s", kind, exc.message)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Try again")
+    return {"received": True}
+
+
+@router.post("/webhook/monnify", status_code=status.HTTP_200_OK)
+async def monnify_webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    """
+    Monnify webhook (set this URL in the Monnify dashboard). The body is never trusted for money:
+    payments, refunds and transfers are looked up again from Monnify's API before anything changes.
+    """
+    raw = await request.body()
+    signed = monnify.verify_signature(raw, request.headers.get("monnify-signature", ""))
+    if not signed and config.MONNIFY_API_KEY.startswith("MK_PROD"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
+    try:
+        event = json.loads(raw or b"{}")
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON")
+    kind = str(event.get("eventType") or "").upper()
+    data = event.get("eventData") if isinstance(event.get("eventData"), dict) else {}
+    try:
+        if kind == "SUCCESSFUL_TRANSACTION":
+            ref = str(data.get("transactionReference") or "")
+            if ref:
+                txn = await monnify.get_transaction(ref)
+                result = await PaymentService.apply_monnify_transaction(db, txn)
+                return {"received": True, "order_id": result.get("order_id")}
+        elif kind in ("SUCCESSFUL_REFUND", "FAILED_REFUND"):
+            from app.modules.payments.refunds import RefundService
+
+            await RefundService.sync_monnify_refund(db, str(data.get("refundReference") or data.get("reference") or ""))
+        elif kind in ("SUCCESSFUL_DISBURSEMENT", "FAILED_DISBURSEMENT", "REVERSED_DISBURSEMENT"):
+            from app.modules.payouts.service import PayoutService
+
+            await PayoutService.sync_direct_transfer(db, str(data.get("reference") or ""), reversed_=kind == "REVERSED_DISBURSEMENT")
+        elif kind == "REJECTED_PAYMENT":
+            logger.warning("Monnify rejected a payment (wrong amount, returned to the sender): %s", data.get("paymentReference"))
+    except HTTPException as exc:
+        # Acknowledge so Monnify stops retrying; logged for manual reconciliation.
+        logger.warning("Monnify webhook %s not applied: %s", kind, exc.detail)
+        return {"received": True, "applied": False, "reason": exc.detail}
+    except monnify.MonnifyError as exc:
+        # Monnify's API was unreachable: make Monnify retry the webhook later.
+        logger.warning("Monnify webhook %s: lookup failed: %s", kind, exc.message)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Try again")
+    return {"received": True}
 
 
 @router.post("/bachs/checkout", status_code=status.HTTP_200_OK)

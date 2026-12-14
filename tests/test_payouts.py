@@ -43,6 +43,13 @@ class FakeDB:
 
 
 class SettleGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Bachs Connect payouts (PAYMENT_PROVIDER=bachs)."""
+
+    def setUp(self):
+        patcher = patch("app.modules.payouts.service.active_provider", return_value="bachs")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     async def _settle(self, account, owed, amount):
         with patch.object(PayoutService, "account_for", AsyncMock(return_value=account)), \
              patch.object(PayoutService, "refresh_account", AsyncMock(side_effect=lambda db, a: a)), \

@@ -28,6 +28,7 @@ class PayoutAccount(Base):
     bank_name = Column(String(100), nullable=True)
     bank_code = Column(String(20), nullable=True)
     account_last4 = Column(String(4), nullable=True)
+    account_number = Column(String(20), nullable=True)  # Monnify pays straight to this account
     account_name = Column(String(150), nullable=True)
     destination_id = Column(String(64), nullable=True)  # Bachs payout destination (pd_...)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -43,8 +44,11 @@ class Settlement(Base):
     payee_id = Column(String(255), nullable=False, index=True)
     amount = Column(Float, nullable=False)
     currency = Column(String(10), nullable=False, default="NGN")
-    status = Column(String(20), nullable=False, default="processing")  # processing | paid | failed
+    # processing | awaiting_otp (Monnify wants the OTP emailed to the account owner) | paid | failed
+    status = Column(String(20), nullable=False, default="processing")
     bachs_transfer_id = Column(String(64), nullable=True, unique=True)
+    provider = Column(String(20), nullable=True)  # 'bachs' (to a connected account) or 'monnify' (straight to bank)
+    provider_reference = Column(String(64), nullable=True, unique=True)  # Monnify transfer reference
     failure_reason = Column(String(500), nullable=True)
     note = Column(String(255), nullable=True)
     created_by = Column(String(255), nullable=True)

@@ -12,6 +12,9 @@ class Payment(Base):
     amount = Column(Float, nullable=False)
     currency = Column(String(10), nullable=False)
     status = Column(String(50), nullable=False, default="pending")  # 'pending', 'paid', 'failed', 'refunded'
+    # The provider's id for the latest checkout opened for this order (Monnify transactionReference),
+    # so the return page can look the payment up even if the provider doesn't send it back.
+    checkout_reference = Column(String(255), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

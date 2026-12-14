@@ -27,6 +27,9 @@ class _Result:
     def first(self):
         return self.value
 
+    def all(self):
+        return [self.value] if self.value is not None else []
+
 
 class FakeDB:
     def __init__(self, prior_refund=None):
@@ -163,7 +166,7 @@ class AdminRefundApiTests(unittest.TestCase):
 
     def test_customers_cannot_refund(self):
         client = self._as(CUSTOMER)
-        self.assertEqual(client.post("/api/v1/admin/orders/ORD-1/refund", json={"method": "bachs"}).status_code, 403)
+        self.assertEqual(client.post("/api/v1/admin/orders/ORD-1/refund", json={"method": "online"}).status_code, 403)
         # The old self-service endpoint is gone.
         self.assertIn(client.post("/api/v1/payments/00000000-0000-0000-0000-000000000000/refunds", json={}).status_code, (404, 405))
 

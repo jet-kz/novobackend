@@ -1,14 +1,14 @@
 """
 Refunds.
 
-Money comes back to the customer through Bachs (POST /v1/refunds) when the payment was a card
-charge. Bank-transfer payments can't be refunded by Bachs: the refund fails with Bachs' message and
-an admin sends the money from the bank, then records it ("manual" refund).
-
-Rules from Bachs (docs: guides/refunds):
-- One refund per charge. A partial refund uses it up; a failed refund doesn't count.
-- The money comes out of Novo's Bachs balance; too little balance -> the refund is refused.
-- Bachs' processing fee is not returned.
+Money goes back to the customer through the provider that took the payment ("online" refund):
+- Monnify (POST /api/v1/refunds/initiate-refund): partial refunds allowed, several per payment, up to
+  the amount paid. Bank-transfer payments go back to the account they came from. Refunds must be
+  switched on for the Monnify account (ask Monnify support).
+- Bachs (POST /v1/refunds): one refund per charge (a partial one uses it up); bank transfers can't be
+  refunded. The money comes out of Novo's Bachs balance and the processing fee isn't returned.
+When the provider refuses, the refund is saved as failed with its message; an admin can retry, or
+send the money by bank transfer and record it ("manual" refund).
 
 When refunds happen:
 - Automatically, in full, when a paid order is cancelled (customer, store or admin), when a payment
@@ -21,7 +21,7 @@ When refunds happen:
   refunds are taken off what we owe them (see PayoutService.earnings).
 
 Order.payment_status for an order that never got delivered follows the refund:
-paid -> refund_pending -> refunded (or back to paid if Bachs refuses, so it shows as needing a refund).
+paid -> refund_pending -> refunded (or back to paid if the provider refuses, so it shows as needing a refund).
 Delivered orders stay 'paid' so the merchant's and rider's earnings still count.
 """
 import logging
@@ -34,6 +34,7 @@ from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.orders.models import Order
+from app.modules.payments import monnify_service as monnify
 from app.modules.payments.bachs_service import BachsError, bachs_request, money
 from app.modules.payments.models import Payment, PaymentTransaction, Refund
 
@@ -80,6 +81,24 @@ def bachs_charge_id(txn: PaymentTransaction) -> Optional[str]:
     return ref[len("bachs:"):] if ref.startswith("bachs:ch_") else None
 
 
+def monnify_transaction_ref(txn: PaymentTransaction) -> Optional[str]:
+    if txn.provider != "monnify":
+        return None
+    ref = _meta(txn).get("transaction_reference")
+    if ref:
+        return str(ref)
+    pr = txn.provider_reference or ""
+    return pr[len("monnify:"):] if pr.startswith("monnify:") else None
+
+
+def online_refundable(txn: PaymentTransaction, active_refunds: list) -> bool:
+    """Can this payment be refunded through its provider right now?"""
+    if txn.provider == "monnify":
+        used = sum(float(r.amount or 0) for r in active_refunds)
+        return bool(monnify_transaction_ref(txn)) and float(txn.amount or 0) - used > 0.005
+    return bool(bachs_charge_id(txn)) and not active_refunds  # Bachs: one refund per charge
+
+
 def _bachs_status(value) -> str:
     s = str(value or "").lower()
     if s in ("success", "succeeded", "paid", "completed"):
@@ -89,14 +108,16 @@ def _bachs_status(value) -> str:
     return "processing"
 
 
-def _friendly(exc: BachsError) -> str:
-    msg = exc.message or "Bachs refused the refund"
+def _friendly(exc, provider: str = "Bachs") -> str:
+    msg = exc.message or f"{provider} refused the refund"
     low = msg.lower()
-    if "insufficient balance" in low:
-        return "Not enough money in Novo's Bachs balance. Top up the balance, then try again."
-    if exc.status_code >= 500 or exc.status_code == 502:
-        return f"Couldn't reach Bachs ({msg}). Try again."
-    return f"Bachs: {msg}"
+    if "insufficient" in low and "balance" in low:
+        return f"Not enough money in Novo's {provider} balance. Top up the balance, then try again."
+    if exc.status_code >= 500:
+        return f"Couldn't reach {provider} ({msg}). Try again."
+    if provider == "Monnify" and "not enabled" in low:
+        return "Refunds aren't switched on for Novo's Monnify account yet. Ask Monnify support to enable them, or refund by bank transfer."
+    return f"{provider}: {msg}"
 
 
 class RefundService:
@@ -132,7 +153,6 @@ class RefundService:
             mine = [r for r in refunds if r.charge_reference == txn.provider_reference]
             active = [r for r in mine if r.status in ACTIVE]
             used = sum(float(r.amount or 0) for r in active)
-            charge_id = bachs_charge_id(txn)
             out.append({
                 "reference": txn.provider_reference,
                 "provider": txn.provider,
@@ -141,8 +161,7 @@ class RefundService:
                 "amount": float(txn.amount or 0),
                 "overpaid_by": float(_meta(txn).get("overpaid_by") or 0),
                 "refunded": round(used, 2),
-                # Bachs takes one refund per charge, so after any active refund nothing more goes through Bachs.
-                "refundable_via_bachs": bool(charge_id) and not active,
+                "refundable_online": online_refundable(txn, active),
                 "refundable": round(max(float(txn.amount or 0) - used, 0), 2),
                 "created_at": txn.created_at.isoformat() if txn.created_at else None,
             })
@@ -234,33 +253,45 @@ class RefundService:
         bearer: str = "platform",
         actor_id: str = "system",
     ) -> Refund:
-        """Refund one charge through Bachs. Always returns the Refund row (status may be 'failed')."""
+        """Refund one charge through the provider that took it. Always returns the Refund row (status may be 'failed')."""
+        if txn.provider == "wittypay":
+            # WittyPay has no refund API. The order stays in the admin "refunds to handle" list.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="WittyPay can't refund online. Send the money to the customer by bank transfer, then record it as a manual refund.",
+            )
         # Lock the payment row so two refunds for the same charge can't race.
         await db.execute(select(Payment).where(Payment.id == txn.payment_id).with_for_update())
         prior = (await db.execute(select(Refund).where(
             Refund.charge_reference == txn.provider_reference, Refund.status.in_(ACTIVE),
-        ))).scalars().first()
-        if prior:
+        ))).scalars().all()
+        if prior and txn.provider != "monnify":
             raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                                 detail="This payment already has a refund. Bachs allows only one refund per payment.")
         full = float(txn.amount or 0)
-        amount = full if amount is None else round(float(amount), 2)
-        if amount <= 0 or amount > full + 0.005:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Refund must be between ₦0 and ₦{full:,.2f}")
+        left = round(full - sum(float(r.amount or 0) for r in prior), 2)
+        if left <= 0:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This payment has already been refunded in full.")
+        amount = left if amount is None else round(float(amount), 2)
+        if amount <= 0 or amount > left + 0.005:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Refund must be between ₦0 and ₦{left:,.2f}")
 
         reason_text = REASONS.get(reason_code, reason_code) + (f" — {note.strip()}" if note and note.strip() else "")
         refund = Refund(
             id=uuid.uuid4(), payment_id=txn.payment_id, order_id=order.id, amount=amount, currency=txn.currency or "NGN",
-            status="processing", reason=reason_text[:500], charge_reference=txn.provider_reference, method="bachs",
+            status="processing", reason=reason_text[:500], charge_reference=txn.provider_reference,
+            method=txn.provider if txn.provider in ("bachs", "monnify") else "bachs",
             bearer=bearer, reason_code=reason_code, created_by=actor_id,
         )
         refund.reference = f"novo-rf-{refund.id.hex[:24]}"
         db.add(refund)
 
         charge_id = bachs_charge_id(txn)
-        if not charge_id:
+        if txn.provider == "monnify":
+            await RefundService._send_monnify(refund, txn, amount, reason_text)
+        elif not charge_id:
             refund.status = "failed"
-            refund.failure_reason = "This payment didn't go through Bachs card checkout, so Bachs can't refund it. Send the money by bank transfer and record it."
+            refund.failure_reason = "This payment can't be refunded online. Send the money by bank transfer and record it."
         else:
             body = {"charge_id": charge_id, "reference": refund.reference, "reason": reason_text[:500],
                     "idempotency_key": refund.reference}
@@ -292,6 +323,60 @@ class RefundService:
         await db.commit()
         RefundService._notify(order.id, refund)
         return refund
+
+    @staticmethod
+    async def _send_monnify(refund: Refund, txn: PaymentTransaction, amount: float, reason_text: str) -> None:
+        meta = _meta(txn)
+        txn_ref = monnify_transaction_ref(txn)
+        if not txn_ref:
+            refund.status, refund.failure_reason = "failed", "This payment has no Monnify reference. Refund it by bank transfer and record it."
+            return
+        try:
+            res = await monnify.initiate_refund(
+                transaction_reference=txn_ref, refund_reference=refund.reference, amount=amount, reason=reason_text,
+                destination_account=meta.get("source_account"), destination_bank_code=meta.get("source_bank_code"),
+            )
+        except monnify.MonnifyError as exc:
+            logger.warning("Monnify refund for %s refused: %s %s", txn_ref, exc.status_code, exc.message)
+            found = None
+            if exc.status_code >= 500:
+                try:  # the request may have gone through before the connection dropped
+                    found = await monnify.get_refund(refund.reference)
+                except monnify.MonnifyError:
+                    found = None
+            if found and found.get("refundStatus"):
+                res = found
+            else:
+                refund.status, refund.failure_reason = "failed", _friendly(exc, "Monnify")[:500]
+                return
+        refund.provider_refund_id = refund.reference
+        refund.status = monnify.refund_status(res.get("refundStatus"))
+        if refund.status == "failed":
+            refund.failure_reason = str(res.get("comment") or "Monnify couldn't complete the refund")[:500]
+
+    @staticmethod
+    async def sync_monnify_refund(db: AsyncSession, reference: str) -> None:
+        """Monnify refund webhook: look the refund up again and update it."""
+        if not reference:
+            return
+        refund = (await db.execute(select(Refund).where(Refund.reference == reference))).scalars().first()
+        if not refund or refund.status == "succeeded":
+            return
+        res = await monnify.get_refund(reference)
+        new = monnify.refund_status(res.get("refundStatus"))
+        if new == refund.status:
+            return
+        refund.status = new
+        if new == "succeeded":
+            refund.completed_at = _now()
+        elif new == "failed":
+            refund.failure_reason = str(res.get("comment") or "Monnify couldn't complete the refund")[:500]
+        order = await db.get(Order, refund.order_id) if refund.order_id else None
+        if order:
+            await RefundService.sync_order_status(db, order)
+        await db.commit()
+        if new == "failed":
+            RefundService._notify(refund.order_id, refund)
 
     @staticmethod
     def _apply_bachs(refund: Refund, res) -> None:

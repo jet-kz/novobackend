@@ -380,6 +380,10 @@ Below is a complete description of all routers registered under `/api/v1/`:
 - `GET /api/v1/payments/{order_id}` — Retrieve transaction status matching order.
 - `POST /api/v1/payments` — Initialize gateway intents (Paystack/Stripe/Flutterwave).
 - `POST /api/v1/payments/{payment_id}/transactions` — Log transaction responses from webhooks.
+- `POST /api/v1/payments/checkout` — Open the hosted payment page (Monnify by default, Bachs if `PAYMENT_PROVIDER=bachs`). Body `{order_id, guest_token?}` → `{checkout_url, checkout_id, provider}`.
+- `POST /api/v1/payments/confirm` — After the customer returns: looks the payment up with the provider and records it. → `{payment_status}`.
+- `POST /api/v1/payments/webhook/monnify` — Monnify webhook (transactions, refunds, disbursements). Every event is re-checked against Monnify's API. Code: `app/modules/payments/monnify_service.py`.
+- `POST /api/v1/payouts/admin/settlements/{id}/authorize` — Monnify payouts with OTP on: body `{otp}`.
 - `GET /api/v1/payments/{payment_id}/refunds` — List refunds on one of the caller's payments.
 - `POST /api/v1/admin/orders/{order_id}/refund` — Admin: refund through Bachs or record a bank-transfer refund (full or partial, with who pays). See `app/modules/payments/refunds.py`.
 - Refunds run automatically when a paid order is cancelled, and for second payments on the same order. Failed deliveries wait for an admin to refund.
