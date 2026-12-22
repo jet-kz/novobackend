@@ -27,6 +27,7 @@ from app.modules.uploads.router import router as uploads_router
 from app.modules.pricing.router import router as pricing_router
 from app.modules.catalog.router import router as catalog_router
 from app.modules.notifications.router import router as notifications_router
+from app.modules.notifications.whatsapp_router import router as whatsapp_router
 from app.modules.payouts.router import router as payouts_router
 from app.modules.admin.router import router as admin_router
 
@@ -121,6 +122,7 @@ app.include_router(inventory_router,  prefix="/api/v1/inventory",   tags=["Inven
 app.include_router(analytics_router,  prefix="/api/v1/analytics",   tags=["Analytics"])
 app.include_router(catalog_router,    prefix="/api/v1/catalog",     tags=["Homepage Catalog"])
 app.include_router(notifications_router, prefix="/api/v1/notifications", tags=["Notifications"])
+app.include_router(whatsapp_router,   prefix="/api/v1/whatsapp",    tags=["WhatsApp"])
 app.include_router(payouts_router,    prefix="/api/v1/payouts",     tags=["Merchant & Rider Payouts"])
 app.include_router(admin_router,      prefix="/api/v1/admin",       tags=["Admin Console"])
 

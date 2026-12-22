@@ -88,3 +88,9 @@ WHATSAPP_API_VERSION: str = os.getenv("WHATSAPP_API_VERSION", "v23.0").strip()
 WHATSAPP_TEMPLATE_LANG: str = os.getenv("WHATSAPP_TEMPLATE_LANG", "en").strip()
 WHATSAPP_ORDER_TEMPLATE: str = os.getenv("WHATSAPP_ORDER_TEMPLATE", "novo_new_order").strip()
 WHATSAPP_CODE_TEMPLATE: str = os.getenv("WHATSAPP_CODE_TEMPLATE", "novo_verify_code").strip()
+# Two-way: vendors tap Accept / Reject / Start preparing / Ready in WhatsApp. Meta calls
+# /api/v1/whatsapp/webhook; WHATSAPP_VERIFY_TOKEN is any secret phrase you also type into Meta's
+# webhook settings, WHATSAPP_APP_SECRET is the app's secret (App settings > Basic) used to check
+# Meta's signature. Replies are refused until the app secret is set.
+WHATSAPP_VERIFY_TOKEN: str = os.getenv("WHATSAPP_VERIFY_TOKEN", "").strip()
+WHATSAPP_APP_SECRET: str = os.getenv("WHATSAPP_APP_SECRET", "").strip()

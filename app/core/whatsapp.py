@@ -1,10 +1,13 @@
 """
 WhatsApp messages through Meta's WhatsApp Cloud API (graph.facebook.com).
 
-Only pre-approved templates are sent, because a business may not start a WhatsApp chat with free
-text. Everything here is a no-op until WHATSAPP_ENABLED is true and the token and phone-number id
+A business may not start a WhatsApp chat with free text, so new-order alerts are pre-approved
+templates. Once a vendor taps a button (or writes), we may answer with free text and reply buttons
+for 24 hours. Everything here is a no-op until WHATSAPP_ENABLED is true and the token and phone-number id
 are set, so the code can ship before Meta approves the business. Setup: WHATSAPP_SETUP.md.
 """
+import hashlib
+import hmac
 import logging
 import re
 
@@ -68,25 +71,62 @@ def template_payload(to: str, name: str, body: list | None = None, buttons: list
     return {"messaging_product": "whatsapp", "recipient_type": "individual", "to": to, "type": "template", "template": template}
 
 
-async def send_template(to: str, name: str, body: list | None = None, buttons: list[dict] | None = None) -> bool:
-    """Send one template message. Returns True if Meta accepted it; logs and returns False otherwise."""
+async def _post(to: str, payload: dict, label: str) -> bool:
     if not whatsapp_enabled() or not to:
         return False
     url = f"https://graph.facebook.com/{config.WHATSAPP_API_VERSION}/{config.WHATSAPP_PHONE_NUMBER_ID}/messages"
     try:
         async with httpx.AsyncClient(timeout=15) as client:
-            res = await client.post(
-                url,
-                headers={"Authorization": f"Bearer {config.WHATSAPP_TOKEN}"},
-                json=template_payload(to, name, body, buttons),
-            )
+            res = await client.post(url, headers={"Authorization": f"Bearer {config.WHATSAPP_TOKEN}"}, json=payload)
     except httpx.HTTPError as exc:
-        logger.warning("WhatsApp %s to …%s failed: %s", name, to[-4:], exc)
+        logger.warning("WhatsApp %s to …%s failed: %s", label, to[-4:], exc)
         return False
     if res.status_code >= 300:
-        logger.warning("WhatsApp %s to …%s rejected (%s): %s", name, to[-4:], res.status_code, res.text[:300])
+        logger.warning("WhatsApp %s to …%s rejected (%s): %s", label, to[-4:], res.status_code, res.text[:300])
         return False
     return True
+
+
+async def send_template(to: str, name: str, body: list | None = None, buttons: list[dict] | None = None) -> bool:
+    """Send one template message. Returns True if Meta accepted it; logs and returns False otherwise."""
+    return await _post(to, template_payload(to, name, body, buttons), name)
+
+
+async def send_text(to: str, text: str) -> bool:
+    """Free text. Only delivered within 24 h of the vendor's last message or button tap."""
+    return await _post(to, {
+        "messaging_product": "whatsapp", "recipient_type": "individual", "to": to,
+        "type": "text", "text": {"body": text[:4000], "preview_url": False},
+    }, "text")
+
+
+async def send_buttons(to: str, text: str, buttons: list[tuple[str, str]]) -> bool:
+    """
+    Message with up to 3 reply buttons: [(id, title)], title max 20 characters. Like send_text, only
+    within 24 h of the vendor's last message (always true here: we answer their button taps).
+    """
+    return await _post(to, {
+        "messaging_product": "whatsapp", "recipient_type": "individual", "to": to,
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": text[:1024]},
+            "action": {"buttons": [
+                {"type": "reply", "reply": {"id": bid[:256], "title": title[:20]}} for bid, title in buttons[:3]
+            ]},
+        },
+    }, "buttons")
+
+
+def verify_meta_signature(raw_body: bytes, header: str) -> bool:
+    """X-Hub-Signature-256: 'sha256=' + hex HMAC-SHA256 of the raw body with the app secret."""
+    if not config.WHATSAPP_APP_SECRET or not header:
+        return False
+    received = header.strip()
+    if received.lower().startswith("sha256="):
+        received = received[len("sha256="):]
+    expected = hmac.new(config.WHATSAPP_APP_SECRET.encode(), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, received.lower())
 
 
 async def send_code(to: str, code: str) -> bool:
@@ -99,10 +139,20 @@ async def send_code(to: str, code: str) -> bool:
     )
 
 
+def _quick_reply(index: int, payload: str) -> dict:
+    return {"type": "button", "sub_type": "quick_reply", "index": str(index),
+            "parameters": [{"type": "payload", "payload": payload}]}
+
+
 async def send_new_order(to: str, *, order_id: str, store: str, total: str, payment: str, items: str, note: str) -> bool:
-    """New-order alert (a 'Utility' template with a static 'Open order' link button)."""
+    """
+    New-order alert: a 'Utility' template whose buttons are, in this order, quick reply 'Accept',
+    quick reply 'Reject' and a static 'Open order' link. Tapping a quick reply sends us its payload
+    (ACCEPT:<order id> / REJECT:<order id>) through the webhook.
+    """
     return await send_template(
         to,
         config.WHATSAPP_ORDER_TEMPLATE,
         body=[order_id, store, total, payment, items, note],
+        buttons=[_quick_reply(0, f"ACCEPT:{order_id}"), _quick_reply(1, f"REJECT:{order_id}")],
     )
